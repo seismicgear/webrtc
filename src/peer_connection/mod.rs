@@ -6,7 +6,8 @@ pub(crate) mod transports;
 use log::error;
 use std::collections::{HashMap, HashSet};
 use std::net::ToSocketAddrs;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::data_channel::{DataChannel, DataChannelEvent, DataChannelImpl};
@@ -14,6 +15,9 @@ use crate::media_stream::{track_local::TrackLocal, track_remote::TrackRemote};
 use crate::rtp_transceiver::{RtpReceiver, RtpSender, RtpTransceiver, RtpTransceiverImpl};
 use crate::runtime::{JoinHandle, Runtime, default_runtime};
 use crate::runtime::{Mutex, Sender, channel};
+use crate::security::authority::{PeerAuthenticator, PeerRole};
+use crate::security::engine::EngineAuthenticator;
+use crate::security::payload::{MediaProtectionPlan, PayloadSession};
 
 use driver::{
     DATA_CHANNEL_EVENT_CHANNEL_CAPACITY, PEER_CONNECTION_DRIVER_EVENT_CHANNEL_CAPACITY,
@@ -35,7 +39,7 @@ use rtc::statistics::StatsSelector;
 use rtc::statistics::report::RTCStatsReport;
 
 use crate::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
-use crate::media_stream::track_remote::TrackRemoteEvent;
+use crate::media_stream::track_remote::QueuedTrackRemoteEvent;
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
 use crate::rtp_transceiver::rtp_sender::RtpSenderImpl;
 pub use rtc::interceptor::{Interceptor, NoopInterceptor, Registry};
@@ -120,6 +124,8 @@ where
     mdns_mode: MulticastDnsMode,
     udp_addrs: Vec<A>,
     tcp_addrs: Vec<A>,
+    peer_authenticator: Option<Arc<PeerAuthenticator>>,
+    media_protection_plan: MediaProtectionPlan,
 }
 
 impl<A: ToSocketAddrs> Default for PeerConnectionBuilder<A, NoopInterceptor> {
@@ -131,6 +137,8 @@ impl<A: ToSocketAddrs> Default for PeerConnectionBuilder<A, NoopInterceptor> {
             mdns_mode: MulticastDnsMode::Disabled,
             udp_addrs: vec![],
             tcp_addrs: vec![],
+            peer_authenticator: None,
+            media_protection_plan: MediaProtectionPlan::default(),
         }
     }
 }
@@ -175,11 +183,27 @@ where
             mdns_mode: self.mdns_mode,
             udp_addrs: self.udp_addrs,
             tcp_addrs: self.tcp_addrs,
+            peer_authenticator: self.peer_authenticator,
+            media_protection_plan: self.media_protection_plan,
         }
     }
 
     pub fn with_runtime(mut self, runtime: Arc<dyn Runtime>) -> Self {
         self.runtime = Some(runtime);
+        self
+    }
+
+    /// Bind the connection to independently enrolled peer authority before
+    /// gathering or sending credentials. The native engine verifies both
+    /// signature contributions over its actual hybrid DTLS channel binding.
+    pub fn with_peer_authenticator(mut self, authenticator: Arc<PeerAuthenticator>) -> Self {
+        self.peer_authenticator = Some(authenticator);
+        self
+    }
+
+    /// Supply the complete media map whose digest is bound by peer authority.
+    pub fn with_media_protection_plan(mut self, plan: MediaProtectionPlan) -> Self {
+        self.media_protection_plan = plan;
         self
     }
 
@@ -199,13 +223,26 @@ where
     }
 
     pub async fn build(self) -> Result<impl PeerConnection> {
+        let authenticator = self.peer_authenticator.ok_or_else(|| {
+            Error::Other("independently enrolled post-quantum peer authority is required".to_owned())
+        })?;
+        authenticator.check().map_err(crate::security::engine::authority_error)?;
+        if self.media_protection_plan.digest() != authenticator.expected().media_manifest_sha512 {
+            return Err(Error::Other("media protection plan does not match peer authority".to_owned()));
+        }
+        let security = PayloadSession::pending_with_plan(
+            self.media_protection_plan,
+            authenticator.local_role() == PeerRole::Client,
+        );
         let runtime = if let Some(runtime) = self.runtime {
             runtime
         } else {
             default_runtime().ok_or_else(|| std::io::Error::other("no async runtime found"))?
         };
 
-        let core = self.builder.build()?;
+        let core = self.builder.with_dtls_peer_authenticator(Arc::new(
+            EngineAuthenticator::new(authenticator.clone(), security.clone())?,
+        )).build()?;
 
         PeerConnectionImpl::new(
             core,
@@ -215,6 +252,8 @@ where
             self.mdns_mode,
             self.udp_addrs,
             self.tcp_addrs,
+            security,
+            authenticator,
         )
         .await
     }
@@ -251,6 +290,14 @@ where
 pub trait PeerConnection: Send + Sync + 'static {
     /// Close the peer connection
     async fn close(&self) -> Result<()>;
+    /// Retire the current authenticated epoch and start a fresh native DTLS
+    /// exchange on this connection with independently enrolled replacement
+    /// authority. Existing data channels close; media track objects remain.
+    async fn rekey(
+        &self,
+        authenticator: Arc<PeerAuthenticator>,
+        plan: MediaProtectionPlan,
+    ) -> Result<()>;
     /// Create an SDP offer
     async fn create_offer(&self, options: Option<RTCOfferOptions>)
     -> Result<RTCSessionDescription>;
@@ -336,6 +383,16 @@ where
     pub(crate) core: Mutex<RTCPeerConnection<I>>,
     /// Runtime for async operations
     pub(crate) runtime: Arc<dyn Runtime>,
+    /// Shared nonce, replay, epoch and revocation state for all payload paths.
+    pub(crate) security: PayloadSession,
+    /// Serializes authority replacement with network effects. Lock this before
+    /// the core whenever both locks are required.
+    pub(crate) peer_authenticator: Mutex<Arc<PeerAuthenticator>>,
+    /// Owner Stop is final and cannot be undone by an in-flight rekey.
+    pub(crate) stopped: AtomicBool,
+    /// Only an explicit admitted rekey resumes a suspended authority epoch.
+    pub(crate) authority_paused: AtomicBool,
+    pub(crate) pending_rekey: AtomicBool,
     /// Event handler
     pub(crate) handler: Arc<dyn PeerConnectionEventHandler>,
     /// RTP Transceivers
@@ -344,10 +401,25 @@ where
     pub(crate) driver_event_tx: Sender<PeerConnectionDriverEvent>,
     /// Channels for incoming data channel events
     pub(crate) data_channel_events_tx: Mutex<HashMap<RTCDataChannelId, Sender<DataChannelEvent>>>,
+    pub(crate) data_channels: Mutex<HashMap<RTCDataChannelId, Weak<dyn DataChannel>>>,
     /// Channels for incoming track remote events
     #[allow(clippy::type_complexity)]
     pub(crate) track_remote_events_tx:
-        Mutex<HashMap<MediaStreamTrackId, (Sender<TrackRemoteEvent>, Arc<dyn TrackRemote>)>>,
+        Mutex<HashMap<MediaStreamTrackId, (Sender<QueuedTrackRemoteEvent>, Arc<dyn TrackRemote>)>>,
+}
+
+impl<I: Interceptor> PeerConnectionRef<I> {
+    pub(crate) async fn retire_data_channels(&self) {
+        let mut events = self.data_channel_events_tx.lock().await;
+        let mut channels = self.data_channels.lock().await;
+        for (_, channel) in channels.drain() {
+            if let Some(channel) = channel.upgrade() { channel.retire(); }
+        }
+        for (_, sender) in events.drain() {
+            let _ = sender.try_send(DataChannelEvent::OnClosing);
+            let _ = sender.try_send(DataChannelEvent::OnClose);
+        }
+    }
 }
 
 impl<I> PeerConnectionImpl<I>
@@ -362,6 +434,8 @@ where
         mdns_mode: MulticastDnsMode,
         udp_addrs: Vec<A>,
         _tcp_addrs: Vec<A>,
+        security: PayloadSession,
+        peer_authenticator: Arc<PeerAuthenticator>,
     ) -> Result<Self> {
         let mut local_addrs = vec![];
         let mut async_udp_sockets = HashMap::new();
@@ -395,7 +469,13 @@ where
             inner: Arc::new(PeerConnectionRef {
                 core: Mutex::new(core),
                 runtime: runtime.clone(),
+                security,
+                peer_authenticator: Mutex::new(peer_authenticator),
+                stopped: AtomicBool::new(false),
+                authority_paused: AtomicBool::new(false),
+                pending_rekey: AtomicBool::new(false),
                 data_channel_events_tx: Mutex::new(HashMap::new()),
+                data_channels: Mutex::new(HashMap::new()),
                 track_remote_events_tx: Mutex::new(HashMap::new()),
                 rtp_transceivers: Mutex::new(HashMap::new()),
                 handler,
@@ -432,23 +512,71 @@ where
     I: Interceptor + 'static,
 {
     async fn close(&self) -> Result<()> {
-        {
-            let mut core = self.inner.core.lock().await;
-            core.close()?;
-        }
-        self.inner
-            .driver_event_tx
-            .send(PeerConnectionDriverEvent::Close)
-            .await
-            .map_err(|e| Error::Other(format!("{:?}", e)))?;
-
+        self.inner.stopped.store(true, Ordering::Release);
+        self.inner.authority_paused.store(true, Ordering::Release);
+        self.inner.pending_rekey.store(false, Ordering::Release);
+        self.inner.security.shutdown();
+        let _ = self.inner.driver_event_tx.try_send(PeerConnectionDriverEvent::Close);
         {
             let mut driver_handle = self.driver_handle.lock().await;
-            if let Some(driver_handle) = driver_handle.take() {
-                driver_handle.abort();
-            }
+            if let Some(driver_handle) = driver_handle.take() { driver_handle.abort(); }
         }
+        {
+            let mut core = self.inner.core.lock().await;
+            let result = core.close();
+            self.inner.retire_data_channels().await;
+            result?;
+        }
+        Ok(())
+    }
 
+    async fn rekey(&self, authenticator: Arc<PeerAuthenticator>, plan: MediaProtectionPlan) -> Result<()> {
+        let mut authority = self.inner.peer_authenticator.lock().await;
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(Error::Other("peer connection is stopped".to_owned()));
+        }
+        authenticator.check().map_err(crate::security::engine::authority_error)?;
+        let previous = authority.expected();
+        let next = authenticator.expected();
+        let same_local_identity = match authenticator.local_role() {
+            PeerRole::Client => next.client == previous.client,
+            PeerRole::Server => next.server == previous.server,
+        };
+        if authenticator.local_role() != authority.local_role() || !same_local_identity
+            || next.tenant != previous.tenant || next.audience != previous.audience
+            || next.payload_epoch <= previous.payload_epoch || next.trust_epoch < previous.trust_epoch
+            || plan.digest() != next.media_manifest_sha512
+        {
+            return Err(Error::Other("replacement peer authority does not advance this connection's context".to_owned()));
+        }
+        let mut core = self.inner.core.lock().await;
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(Error::Other("peer connection is stopped".to_owned()));
+        }
+        // The same gate is held across each actual network write. Advancing
+        // this epoch cannot race a writer carrying the previous authority.
+        self.inner.security.prepare_rekey(plan, authenticator.local_role() == PeerRole::Client,
+            next.payload_epoch, next.trust_epoch)?;
+        self.inner.authority_paused.store(true, Ordering::Release);
+        self.inner.pending_rekey.store(false, Ordering::Release);
+        self.inner.retire_data_channels().await;
+        core.suspend_dtls_for_rekey()?;
+        *authority = authenticator.clone();
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(Error::Other("peer connection is stopped".to_owned()));
+        }
+        authenticator.check().map_err(crate::security::engine::authority_error)?;
+        core.restart_dtls_with_peer_authenticator(Arc::new(EngineAuthenticator::new(
+            authenticator, self.inner.security.clone(),
+        )?))?;
+        // The driver delivers native old-channel close events before allowing
+        // any ID to be reused or writing the new handshake's first datagram.
+        self.inner.pending_rekey.store(true, Ordering::Release);
+        drop(core);
+        drop(authority);
+        // A full queue already wakes the driver; no owner Stop waits behind
+        // application messages to deliver this notification.
+        let _ = self.inner.driver_event_tx.try_send(PeerConnectionDriverEvent::WriteNotify);
         Ok(())
     }
 
@@ -561,6 +689,9 @@ where
     }
 
     async fn set_configuration(&self, configuration: RTCConfiguration) -> Result<()> {
+        let authority = self.inner.peer_authenticator.lock().await;
+        authority.check().map_err(crate::security::engine::authority_error)?;
+        if self.inner.stopped.load(Ordering::Acquire) { return Err(Error::Other("peer connection is stopped".to_owned())); }
         let mut core = self.inner.core.lock().await;
         core.set_configuration(configuration)
     }
@@ -570,6 +701,11 @@ where
         label: &str,
         options: Option<RTCDataChannelInit>,
     ) -> Result<Arc<dyn DataChannel>> {
+        let authority = self.inner.peer_authenticator.lock().await;
+        authority.check().map_err(crate::security::engine::authority_error)?;
+        if self.inner.stopped.load(Ordering::Acquire) || self.inner.authority_paused.load(Ordering::Acquire) {
+            return Err(Error::Other("peer authority is suspended".to_owned()));
+        }
         // Create the data channel via the core
         let channel_id = {
             let mut core = self.inner.core.lock().await;
@@ -583,11 +719,13 @@ where
             data_channels.insert(channel_id, evt_tx);
         }
 
-        Ok(Arc::new(DataChannelImpl::new(
+        let channel: Arc<dyn DataChannel> = Arc::new(DataChannelImpl::new(
             channel_id,
             self.inner.clone(),
             evt_rx,
-        )))
+        ));
+        self.inner.data_channels.lock().await.insert(channel_id, Arc::downgrade(&channel));
+        Ok(channel)
     }
 
     /// Get the list of rtp sender
@@ -641,9 +779,11 @@ where
 
     /// Add a Track to the PeerConnection
     async fn add_track(&self, track: Arc<dyn TrackLocal>) -> Result<Arc<dyn RtpSender>> {
+        let metadata = track.track().await;
+        self.inner.security.validate_local_track(&metadata)?;
         let id: RTCRtpTransceiverId = {
             let mut core = self.inner.core.lock().await;
-            core.add_track(track.track().await)?.into()
+            core.add_track(metadata)?.into()
         };
 
         let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
@@ -687,9 +827,11 @@ where
         track: Arc<dyn TrackLocal>,
         init: Option<RTCRtpTransceiverInit>,
     ) -> Result<Arc<dyn RtpTransceiver>> {
+        let metadata = track.track().await;
+        self.inner.security.validate_local_track(&metadata)?;
         let id: RTCRtpTransceiverId = {
             let mut core = self.inner.core.lock().await;
-            core.add_transceiver_from_track(track.track().await, init)?
+            core.add_transceiver_from_track(metadata, init)?
         };
 
         let mut rtp_transceivers = self.inner.rtp_transceivers.lock().await;
@@ -754,3 +896,4 @@ where
         core.get_stats(now, selector)
     }
 }
+

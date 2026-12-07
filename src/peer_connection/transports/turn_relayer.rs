@@ -1,6 +1,8 @@
 //! TURN relayer for async peer connections.
 
 use crate::runtime;
+use super::turn_tls::{self, TurnTlsWriter};
+pub(crate) use super::turn_tls::TurnTlsReader;
 use log::{debug, error, trace, warn};
 use rtc::ice::url::SchemeType;
 use rtc::peer_connection::configuration::{RTCIceServer, RTCIceTransportPolicy};
@@ -11,16 +13,25 @@ use rtc::peer_connection::transport::{
 use rtc::sansio::Protocol;
 use rtc::shared::error::{Error, Result};
 use rtc::shared::{FourTuple, TaggedBytesMut, TransportContext, TransportProtocol};
-use rtc::stun::message::{METHOD_BINDING, Message as StunMessage, is_stun_message};
+use rtc::stun::message::{METHOD_ALLOCATE, METHOD_BINDING, METHOD_CHANNEL_BIND,
+    METHOD_CREATE_PERMISSION, METHOD_REFRESH, Message as StunMessage, is_stun_message};
 use rtc::turn::client::{
     Client as TurnClient, ClientConfig as TurnClientConfig, Event as TurnEvent,
 };
 use rtc::turn::proto::chandata::ChannelData;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const MAX_PENDING_PACKETS_PER_PEER: usize = 64;
+const MAX_TURN_URLS: usize = 64;
+const MAX_TLS_CONNECTIONS: usize = 16;
+const MAX_TLS_CONNECT_ATTEMPTS: usize = 16;
+const TLS_GATHER_TIMEOUT: Duration = Duration::from_secs(20);
+const TLS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REKEY_QUEUED_ITEMS: usize = 4096;
 
 #[derive(Debug)]
 pub enum RTCTurnRelayEventIn {
@@ -29,6 +40,7 @@ pub enum RTCTurnRelayEventIn {
 
 #[derive(Debug)]
 pub enum RTCTurnRelayEventOut {
+    TlsConnected { four_tuple: FourTuple, reader: TurnTlsReader },
     LocalIceCandidate(RTCIceCandidateInit),
     TurnGatheringComplete,
 }
@@ -46,6 +58,9 @@ struct ManagedTurnClient {
     local_addr: SocketAddr,
     relay_addr: Option<SocketAddr>,
     gather_finished: bool,
+    source: (usize, usize),
+    tls_writer: Option<TurnTlsWriter>,
+    retained_events: VecDeque<TurnEvent>,
 }
 
 pub struct RTCTurnRelayer {
@@ -61,6 +76,8 @@ pub struct RTCTurnRelayer {
     wouts: VecDeque<TaggedBytesMut>,
     routs: VecDeque<TaggedBytesMut>,
     events: VecDeque<RTCTurnRelayEventOut>,
+    retry_tls: bool,
+    closed: bool,
 }
 
 impl RTCTurnRelayer {
@@ -82,6 +99,8 @@ impl RTCTurnRelayer {
             wouts: VecDeque::new(),
             routs: VecDeque::new(),
             events: VecDeque::new(),
+            retry_tls: false,
+            closed: false,
         }
     }
 
@@ -97,42 +116,82 @@ impl RTCTurnRelayer {
         self.relay_addrs.contains_key(&local_addr)
     }
 
+    pub(crate) fn needs_tls_retry(&self) -> bool { !self.closed && self.retry_tls }
+
     pub async fn gather(&mut self) -> Result<()> {
+        let runtime = runtime::default_runtime()
+            .ok_or_else(|| Error::Other("TURN gathering requires a runtime".to_owned()))?;
+        self.gather_with_runtime(runtime).await
+    }
+
+    pub async fn gather_with_runtime(&mut self, runtime: Arc<dyn runtime::Runtime>) -> Result<()> {
+        if self.closed { return Err(Error::Other("TURN relayer is closed".to_owned())); }
+        let closed_tls: Vec<FourTuple> = self.clients.iter()
+            .filter(|(_, client)| client.tls_writer.as_ref().is_some_and(TurnTlsWriter::is_closed))
+            .map(|(tuple, _)| *tuple).collect();
+        for tuple in closed_tls { self.remove_client(tuple); }
+        self.maybe_emit_gathering_complete();
         if self.state == RTCIceGatheringState::Gathering {
             return Ok(());
         }
 
-        if self.state == RTCIceGatheringState::Complete {
+        if self.state == RTCIceGatheringState::Complete && !self.retry_tls {
             self.emit_existing_candidates()?;
             self.events
                 .push_back(RTCTurnRelayEventOut::TurnGatheringComplete);
             return Ok(());
         }
 
+        if self.ice_servers.iter().map(|server| server.urls.len()).sum::<usize>() > MAX_TURN_URLS {
+            return Err(Error::Other("TURN server configuration exceeds its bound".to_owned()));
+        }
+        // Parse all configured URLs before starting any allocation. A malformed
+        // later entry cannot leave the gathering state permanently half-started.
+        let servers = self.ice_servers.iter().map(RTCIceServer::urls).collect::<Result<Vec<_>>>()?;
+        if servers.iter().flatten().any(|url| url.scheme == SchemeType::Turn) {
+            return Err(Error::Other("TURN allocation requires an admitted hybrid TLS connection".to_owned()));
+        }
         self.state = RTCIceGatheringState::Gathering;
+        self.retry_tls = false;
+        let started = Instant::now();
+        let mut tls_attempts = 0usize;
+        let mut tls_config = None;
+        let mut secure_failure = false;
 
-        for ice_server in &self.ice_servers {
-            let urls = ice_server.urls()?;
-
-            for url in urls {
+        for (server_index, urls) in servers.into_iter().enumerate() {
+            for (url_index, url) in urls.into_iter().enumerate() {
                 if !matches!(url.scheme, SchemeType::Turn | SchemeType::Turns) {
                     continue;
                 }
 
-                if url.is_secure() {
-                    warn!("Skipping unsupported secure TURN url {}", url);
+                let secure = url.is_secure();
+                if (secure && url.proto.to_string() != "tcp") || (!secure && url.proto.to_string() != "udp") {
+                    if secure { secure_failure = true; self.retry_tls = true; }
+                    warn!("Skipping unsupported TURN URI transport");
                     continue;
                 }
 
-                if url.proto.to_string() != "udp" {
-                    warn!("Skipping unsupported non-UDP TURN url {}", url);
+                let source = (server_index, url_index);
+                if secure && self.clients.values().any(|client|
+                    client.source == source && client.tls_writer.as_ref().is_some_and(|writer| !writer.is_closed())) {
                     continue;
                 }
 
-                let turn_server_addr = format!("{}:{}", url.host, url.port);
-                let resolved_addrs = match runtime::resolve_host(&turn_server_addr).await {
+                let turn_server_addr = match url.host.parse::<std::net::IpAddr>() {
+                    Ok(ip) => SocketAddr::new(ip, url.port).to_string(),
+                    Err(_) => format!("{}:{}", url.host, url.port),
+                };
+                let Some(remaining) = TLS_GATHER_TIMEOUT.checked_sub(started.elapsed()) else {
+                    if secure { secure_failure = true; self.retry_tls = true; }
+                    continue;
+                };
+                let budget = remaining.min(DNS_TIMEOUT);
+                let public_url = format!("{}:{}?transport={}", url.scheme, turn_server_addr, url.proto);
+                let resolved_addrs = match turn_tls::within(runtime.as_ref(), budget,
+                    runtime.resolve_host(turn_server_addr.clone())).await {
                     Ok(addrs) => addrs,
                     Err(err) => {
+                        if secure { secure_failure = true; self.retry_tls = true; }
                         error!(
                             "Failed to resolve TURN server {}: {}",
                             turn_server_addr, err
@@ -141,63 +200,144 @@ impl RTCTurnRelayer {
                     }
                 };
 
-                for local_addr in &self.local_addrs {
-                    let Some(peer_addr) = resolved_addrs
-                        .iter()
-                        .copied()
-                        .find(|addr| addr.is_ipv4() == local_addr.is_ipv4())
-                    else {
-                        continue;
-                    };
-
-                    let four_tuple = FourTuple {
-                        local_addr: *local_addr,
-                        peer_addr,
-                    };
-                    if self.clients.contains_key(&four_tuple) {
-                        continue;
+                if secure {
+                    if self.clients.values().filter(|client| client.tls_writer.is_some()).count() >= MAX_TLS_CONNECTIONS {
+                        secure_failure = true; self.retry_tls = true; continue;
                     }
-
-                    let mut client = TurnClient::new(TurnClientConfig {
-                        stun_serv_addr: peer_addr.to_string(),
-                        turn_serv_addr: peer_addr.to_string(),
-                        local_addr: *local_addr,
+                    if tls_config.is_none() {
+                        match turn_tls::client_config() {
+                            Ok(config) => tls_config = Some(config),
+                            Err(_) => { secure_failure = true; self.retry_tls = true; continue; }
+                        }
+                    }
+                    let mut seen = HashSet::new();
+                    let addresses: Vec<_> = resolved_addrs.into_iter()
+                        .filter(|address| self.local_addrs.iter().any(|local| local.is_ipv4() == address.is_ipv4()))
+                        .filter(|address| seen.insert(*address)).take(4).collect();
+                    let mut admitted = None;
+                    for attempt in 0..4 {
+                        if addresses.is_empty() || tls_attempts >= MAX_TLS_CONNECT_ATTEMPTS { break; }
+                        let Some(remaining) = TLS_GATHER_TIMEOUT.checked_sub(started.elapsed()) else { break; };
+                        if remaining.is_zero() { break; }
+                        tls_attempts += 1;
+                        let address = addresses[attempt % addresses.len()];
+                        let Some(config) = tls_config.as_ref() else { break; };
+                        match turn_tls::connect(runtime.clone(), config.clone(), &url.host, address,
+                            remaining.min(TLS_CONNECT_TIMEOUT)).await {
+                            Ok(connection) => {
+                                let tuple = FourTuple { local_addr: connection.local_addr, peer_addr: connection.peer_addr };
+                                if self.clients.contains_key(&tuple) || !self.local_addrs.iter()
+                                    .any(|local| local.ip() == connection.local_addr.ip()) { continue; }
+                                admitted = Some((tuple, connection)); break;
+                            }
+                            Err(_) => { debug!("Hybrid TURN TLS connection admission failed for {}", address); }
+                        }
+                    }
+                    let Some((four_tuple, connection)) = admitted else {
+                        secure_failure = true; self.retry_tls = true; continue;
+                    };
+                    // The admission fixes the authenticated TCP/TLS hop to the
+                    // selected socket tuple; the peer allocation remains UDP.
+                    let mut client = match TurnClient::new_protected(TurnClientConfig {
+                        stun_serv_addr: connection.peer_addr.to_string(),
+                        turn_serv_addr: connection.peer_addr.to_string(),
+                        local_addr: connection.local_addr,
                         transport_protocol: TransportProtocol::UDP,
-                        username: url.username.clone(),
-                        password: url.password.clone(),
-                        realm: String::new(),
-                        software: String::new(),
-                        rto_in_ms: 0,
-                    })?;
-
-                    let allocate_tid = client.allocate()?;
-                    debug!(
-                        "TURN allocation started from {} to {} via {}",
-                        local_addr, peer_addr, url
-                    );
-
-                    self.clients.insert(
-                        four_tuple,
-                        ManagedTurnClient {
-                            client,
-                            url: url.to_string(),
-                            allocate_tid,
-                            local_addr: *local_addr,
-                            relay_addr: None,
-                            gather_finished: false,
-                        },
-                    );
+                        username: url.username.clone(), password: url.password.clone(),
+                        realm: String::new(), software: String::new(), rto_in_ms: 0,
+                    }, connection.admission.clone()) {
+                        Ok(client) => client,
+                        Err(_) => { secure_failure = true; self.retry_tls = true; continue; }
+                    };
+                    let allocate_tid = match client.allocate() {
+                        Ok(id) => id,
+                        Err(_) => { secure_failure = true; self.retry_tls = true; continue; }
+                    };
+                    self.clients.insert(four_tuple, ManagedTurnClient {
+                        client, url: public_url, allocate_tid,
+                        local_addr: connection.local_addr, relay_addr: None, gather_finished: false,
+                        source, tls_writer: Some(connection.writer), retained_events: VecDeque::new(),
+                    });
+                    self.events.push_back(RTCTurnRelayEventOut::TlsConnected {
+                        four_tuple, reader: connection.reader,
+                    });
+                    continue;
                 }
+
             }
         }
 
-        if self.clients.is_empty() {
-            self.state = RTCIceGatheringState::Complete;
-            self.events
-                .push_back(RTCTurnRelayEventOut::TurnGatheringComplete);
+        self.emit_existing_candidates()?;
+        self.maybe_emit_gathering_complete();
+        if secure_failure {
+            return Err(Error::Other("A configured secure TURN endpoint did not admit hybrid TLS; no plaintext retry was made for that endpoint".to_owned()));
         }
-
         Ok(())
+    }
+
+    /// The driver routes TCP here before considering any UDP socket. A missing
+    /// or dead allocation is an error, never permission to send plaintext.
+    pub async fn write_tls(&mut self, message: &TaggedBytesMut) -> Result<usize> {
+        if self.closed || message.transport.transport_protocol != TransportProtocol::TCP {
+            return Err(Error::Other("Invalid TURN TLS write".to_owned()));
+        }
+        let tuple = FourTuple::from(&message.transport);
+        let writer = self.clients.get_mut(&tuple).and_then(|client| client.tls_writer.as_mut())
+            .ok_or_else(|| Error::Other("No admitted TURN TLS allocation for this stream".to_owned()))?;
+        if writer.send(&message.message).await.is_err() {
+            self.remove_client(tuple);
+            self.maybe_emit_gathering_complete();
+            return Err(Error::Other("TURN TLS stream write failed".to_owned()));
+        }
+        Ok(message.message.len())
+    }
+
+    /// Retire application datagrams at the membership boundary without
+    /// replacing the server allocation, its permissions or its TLS socket.
+    pub(crate) fn retire_payload_epoch(&mut self) {
+        self.pending_packets.clear();
+        self.routs.clear();
+        let mut budget = MAX_REKEY_QUEUED_ITEMS;
+        let mut retained = VecDeque::new();
+        let mut close = HashSet::new();
+        while let Some(packet) = self.wouts.pop_front() {
+            if budget == 0 {
+                close.extend(self.clients.keys().copied());
+                self.wouts.clear();
+                break;
+            }
+            budget -= 1;
+            if Self::is_allocation_control(&packet) { retained.push_back(packet); }
+        }
+        self.wouts = retained;
+        for (tuple, client) in &mut self.clients {
+            if close.contains(tuple) { continue; }
+            while let Some(mut packet) = client.client.poll_write() {
+                if budget == 0 { close.insert(*tuple); break; }
+                budget -= 1;
+                if Self::is_allocation_control(&packet) {
+                    if client.tls_writer.is_some() { packet.transport.transport_protocol = TransportProtocol::TCP; }
+                    self.wouts.push_back(packet);
+                }
+            }
+            let mut events = VecDeque::new();
+            while let Some(event) = client.retained_events.pop_front().or_else(|| client.client.poll_event()) {
+                if budget == 0 { close.insert(*tuple); break; }
+                budget -= 1;
+                if !matches!(event, TurnEvent::DataIndicationOrChannelData(..)) { events.push_back(event); }
+            }
+            client.retained_events = events;
+        }
+        for tuple in close { self.remove_client(tuple); }
+        self.maybe_emit_gathering_complete();
+    }
+
+    pub(crate) fn is_allocation_control(packet: &TaggedBytesMut) -> bool {
+        if !is_stun_message(&packet.message) { return false; }
+        let mut message = StunMessage::new();
+        message.raw = packet.message.to_vec();
+        message.decode().is_ok() && matches!(message.typ.method,
+            METHOD_ALLOCATE | METHOD_BINDING | METHOD_CHANNEL_BIND | METHOD_CREATE_PERMISSION | METHOD_REFRESH)
     }
 
     fn emit_existing_candidates(&mut self) -> Result<()> {
@@ -253,15 +393,18 @@ impl RTCTurnRelayer {
 
     fn matching_client_key(&self, msg: &TaggedBytesMut) -> Option<FourTuple> {
         let exact = FourTuple::from(&msg.transport);
-        if self.clients.contains_key(&exact) {
-            return Some(exact);
+        if let Some(client) = self.clients.get(&exact) {
+            let expected = if client.tls_writer.is_some() { TransportProtocol::TCP } else { TransportProtocol::UDP };
+            return (msg.transport.transport_protocol == expected).then_some(exact);
         }
+
+        if msg.transport.transport_protocol != TransportProtocol::UDP { return None; }
 
         let same_local: Vec<FourTuple> = self
             .clients
-            .keys()
-            .copied()
-            .filter(|four_tuple| four_tuple.local_addr == msg.transport.local_addr)
+            .iter()
+            .filter(|(four_tuple, client)| four_tuple.local_addr == msg.transport.local_addr && client.tls_writer.is_none())
+            .map(|(four_tuple, _)| *four_tuple)
             .collect();
         if same_local.is_empty() {
             return None;
@@ -318,6 +461,8 @@ impl RTCTurnRelayer {
 
     fn remove_client(&mut self, four_tuple: FourTuple) {
         if let Some(mut managed_client) = self.clients.remove(&four_tuple) {
+            if managed_client.tls_writer.is_some() { self.retry_tls = !self.closed; }
+            self.wouts.retain(|packet| FourTuple::from(&packet.transport) != four_tuple);
             if let Some(relay_addr) = managed_client.relay_addr.take() {
                 self.relay_addrs.remove(&relay_addr);
                 self.pending_packets
@@ -455,7 +600,10 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
 
     fn poll_write(&mut self) -> Option<Self::Wout> {
         for managed_client in self.clients.values_mut() {
-            while let Some(msg) = managed_client.client.poll_write() {
+            while let Some(mut msg) = managed_client.client.poll_write() {
+                if managed_client.tls_writer.is_some() {
+                    msg.transport.transport_protocol = TransportProtocol::TCP;
+                }
                 self.wouts.push_back(msg);
             }
         }
@@ -476,13 +624,15 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
         let keys: Vec<FourTuple> = self.clients.keys().copied().collect();
         for four_tuple in keys {
             let mut gathered_complete = false;
+            let mut failed_tls_allocation = false;
             let mut local_candidate = None;
             let mut pending_flush: Vec<(SocketAddr, SocketAddr)> = vec![];
             let mut pending_drop: Vec<(SocketAddr, SocketAddr)> = vec![];
             let mut read_msgs: Vec<TaggedBytesMut> = vec![];
 
             if let Some(managed_client) = self.clients.get_mut(&four_tuple) {
-                while let Some(event) = managed_client.client.poll_event() {
+                while let Some(event) = managed_client.retained_events.pop_front()
+                    .or_else(|| managed_client.client.poll_event()) {
                     match event {
                         TurnEvent::AllocateResponse(tid, relay_addr) => {
                             if tid == managed_client.allocate_tid {
@@ -505,6 +655,7 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                                 );
                                 managed_client.gather_finished = true;
                                 gathered_complete = true;
+                                failed_tls_allocation = managed_client.tls_writer.is_some();
                             }
                         }
                         TurnEvent::CreatePermissionResponse(tid, peer_addr) => {
@@ -545,11 +696,21 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
                             } else if tid == managed_client.allocate_tid {
                                 managed_client.gather_finished = true;
                                 gathered_complete = true;
+                                failed_tls_allocation = managed_client.tls_writer.is_some();
                             }
                         }
                         TurnEvent::BindingResponse(_, _) | TurnEvent::BindingError(_, _) => {}
                     }
                 }
+            }
+
+            if failed_tls_allocation {
+                // A rejected or timed-out allocation cannot be reused merely
+                // because its TLS socket remains open. The next ICE gathering
+                // performs a fresh bounded authenticated connection.
+                self.remove_client(four_tuple);
+                self.maybe_emit_gathering_complete();
+                continue;
             }
 
             for (relay_addr, peer_addr) in pending_flush {
@@ -599,10 +760,13 @@ impl Protocol<TaggedBytesMut, TaggedBytesMut, RTCTurnRelayEventIn> for RTCTurnRe
     }
 
     fn close(&mut self) -> Result<()> {
+        self.closed = true;
+        self.retry_tls = false;
         let keys: Vec<FourTuple> = self.clients.keys().copied().collect();
         for key in keys {
             self.remove_client(key);
         }
+        self.events.clear(); self.wouts.clear(); self.routs.clear();
         Ok(())
     }
 }
@@ -691,3 +855,4 @@ mod tests {
         });
     }
 }
+

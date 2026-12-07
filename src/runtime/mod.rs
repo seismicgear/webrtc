@@ -70,6 +70,55 @@ pub trait Runtime: Send + Sync + Debug + 'static {
         &'a self,
         remote_addr: SocketAddr,
     ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AsyncTcpStream>>> + Send + 'a>>;
+
+    /// Open a TCP stream with cancellation-safe futures I/O for the hybrid TLS
+    /// adapter. Custom runtimes must opt in; plaintext TCP is never a fallback.
+    fn connect_tls_socket<'a>(
+        &'a self,
+        _remote_addr: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AsyncTlsSocket>>> + Send + 'a>> {
+        Box::pin(async {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "Runtime has no hybrid TLS socket adapter"))
+        })
+    }
+
+    /// Resolve a host using this runtime, including when both runtime features
+    /// are compiled and the caller explicitly selects Smol.
+    fn resolve_host<'a>(
+        &'a self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
+        Box::pin(async move {
+            #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+            { crate::runtime::resolve_host(&host).await }
+            #[cfg(not(any(feature = "runtime-tokio", feature = "runtime-smol")))]
+            { let _ = host; Err(io::Error::new(io::ErrorKind::Unsupported, "Runtime has no resolver adapter")) }
+        })
+    }
+
+    /// A timer belonging to this runtime. TLS deadlines cannot assume a Tokio
+    /// reactor merely because the binary also enables the Tokio feature.
+    fn delay<'a>(
+        &'a self,
+        duration: Duration,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            #[cfg(any(feature = "runtime-tokio", feature = "runtime-smol"))]
+            { crate::runtime::sleep(duration).await; Ok(()) }
+            #[cfg(not(any(feature = "runtime-tokio", feature = "runtime-smol")))]
+            { let _ = duration; Err(io::Error::new(io::ErrorKind::Unsupported, "Runtime has no timer adapter")) }
+        })
+    }
+}
+
+/// Raw runtime I/O consumed by the maintained Rustls TLS implementation.
+/// This trait carries no authentication assertion: the TLS adapter admits the
+/// certificate, hostname, protocol and actual negotiated group itself.
+pub trait AsyncTlsSocket:
+    futures::io::AsyncRead + futures::io::AsyncWrite + Unpin + Send + Sync + Debug + 'static
+{
+    fn local_addr(&self) -> io::Result<SocketAddr>;
+    fn peer_addr(&self) -> io::Result<SocketAddr>;
 }
 
 /// Abstract implementation of a UDP socket for runtime independence
@@ -307,3 +356,4 @@ pub type Receiver<T> = smol::SmolReceiver<T>;
 pub type BroadcastSender<T> = smol::SmolBroadcastSender<T>;
 #[cfg(all(not(feature = "runtime-tokio"), feature = "runtime-smol"))]
 pub type BroadcastReceiver<T> = smol::SmolBroadcastReceiver<T>;
+

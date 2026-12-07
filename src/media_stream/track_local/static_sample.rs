@@ -1,6 +1,8 @@
 use crate::error::{Error, Result};
 use crate::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
 use crate::media_stream::track_local::{TrackLocal, TrackLocalContext};
+use crate::security::payload::{MediaProtection, MAX_FRAME_BYTES, RTP_SFRAME_OVERHEAD};
+use bytes::BytesMut;
 use rtc::media::Sample;
 use rtc::media_stream::{
     MediaStreamId, MediaStreamTrack, MediaStreamTrackId, MediaStreamTrackState,
@@ -11,6 +13,7 @@ use rtc::rtp::sequence::Sequencer;
 use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpEncodingParameters, RtpCodecKind};
 use rtc::rtp_transceiver::{RtpStreamId, SSRC};
 use rtc::shared::error::flatten_errs;
+use rtc::shared::marshal::MarshalSize;
 use rtc::{rtcp, rtp};
 use std::collections::HashMap;
 
@@ -23,18 +26,21 @@ pub struct TrackLocalStaticSample {
     rtp_track: TrackLocalStaticRTP,
     packetizers: HashMap<SSRC, Mutex<Box<dyn Packetizer>>>,
     sequencers: HashMap<SSRC, Box<dyn Sequencer>>,
+    frame_sequencers: HashMap<SSRC, Box<dyn Sequencer>>,
+    send_locks: HashMap<SSRC, Mutex<()>>,
 }
 
 impl TrackLocalStaticSample {
     pub fn new(track: MediaStreamTrack) -> Result<Self> {
         let (mut packetizers, mut sequencers) = (HashMap::new(), HashMap::new());
+        let (mut frame_sequencers, mut send_locks) = (HashMap::new(), HashMap::new());
         for ssrc in track.ssrcs() {
             if let Some(codec) = track.codec(ssrc) {
                 let payloader = codec.payloader()?;
                 let sequencer: Box<dyn Sequencer> = Box::new(rtp::sequence::new_random_sequencer());
                 let packetizer: Mutex<Box<dyn Packetizer>> =
                     Mutex::new(Box::new(rtp::packetizer::new_packetizer(
-                        RTP_OUTBOUND_MTU,
+                        RTP_OUTBOUND_MTU - RTP_SFRAME_OVERHEAD - 128,
                         0, // Value is handled when writing
                         ssrc,
                         payloader,
@@ -43,6 +49,9 @@ impl TrackLocalStaticSample {
                     )));
                 packetizers.insert(ssrc, packetizer);
                 sequencers.insert(ssrc, sequencer);
+                frame_sequencers.insert(ssrc, Box::new(rtp::sequence::new_random_sequencer())
+                    as Box<dyn Sequencer>);
+                send_locks.insert(ssrc, Mutex::new(()));
             }
         }
 
@@ -50,6 +59,8 @@ impl TrackLocalStaticSample {
             rtp_track: TrackLocalStaticRTP::new(track),
             packetizers,
             sequencers,
+            frame_sequencers,
+            send_locks,
         })
     }
 
@@ -63,6 +74,17 @@ impl TrackLocalStaticSample {
         sample: &Sample,
         extensions: &[rtp::extension::HeaderExtension],
     ) -> Result<()> {
+        let send_lock = self.send_locks.get(&ssrc).ok_or(Error::CodecNotFound)?;
+        let _sending = send_lock.lock().await;
+        if sample.data.len() > MAX_FRAME_BYTES || sample.prev_dropped_packets > 65_535 {
+            return Err(Error::Other("encoded sample exceeds its bound".into()));
+        }
+        let security = self.rtp_track.payload_session().await?;
+        let generation = security.generation()?;
+        let stream = self.stream_id().await;
+        let track = self.track_id().await;
+        let codec = self.codec(ssrc).await.ok_or(Error::CodecNotFound)?;
+        let mode = security.local_media_mode(&stream, &track, ssrc, &codec.mime_type)?;
         // skip packets by the number of previously dropped packets
         if let Some(sequencer) = self.sequencers.get(&ssrc) {
             for _ in 0..sample.prev_dropped_packets {
@@ -70,28 +92,53 @@ impl TrackLocalStaticSample {
             }
         }
 
-        let clock_rate = if let Some(codec) = self.codec(ssrc).await {
-            codec.clock_rate as f64
+        let clock_rate = codec.clock_rate as f64;
+
+        let mut packets = if let Some(packetizer) = self.packetizers.get(&ssrc) {
+            let mut packetizer = packetizer.lock().await;
+            let samples = (sample.duration.as_secs_f64() * clock_rate) as u32;
+            if sample.prev_dropped_packets > 0 {
+                let skipped = samples.checked_mul(sample.prev_dropped_packets as u32)
+                    .ok_or_else(|| Error::Other("sample timestamp advance exceeds its bound".into()))?;
+                packetizer.skip_samples(skipped);
+            }
+            packetizer.packetize(&sample.data, samples)?
         } else {
             return Err(Error::CodecNotFound);
         };
 
-        let packets = if let Some(packetizer) = self.packetizers.get(&ssrc) {
-            let mut packetizer = packetizer.lock().await;
-            let samples = (sample.duration.as_secs_f64() * clock_rate) as u32;
-            if sample.prev_dropped_packets > 0 {
-                packetizer.skip_samples(samples * sample.prev_dropped_packets as u32);
+        if mode == MediaProtection::EncodedFrame {
+            // RTP SFrame draft -03 section 5.1.1: obtain RTP metadata from the
+            // last codec packet, encrypt the original raw frame once, and only
+            // then fragment ciphertext. Ciphertext never enters a codec parser.
+            let Some(template) = packets.pop() else { return Ok(()); };
+            let template = self.rtp_track.apply_extensions(template, extensions).await?;
+            let available = RTP_OUTBOUND_MTU.checked_sub(template.header.marshal_size() + 1)
+                .filter(|available| *available >= 64)
+                .ok_or_else(|| Error::Other("RTP extensions exceed the frame packet budget".into()))?;
+            let ciphertext = security.seal_frame(&stream, &track, ssrc, &codec.mime_type, &sample.data)?;
+            let sequencer = self.frame_sequencers.get(&ssrc).ok_or(Error::CodecNotFound)?;
+            let count = ciphertext.len().div_ceil(available);
+            for (index, fragment) in ciphertext.chunks(available).enumerate() {
+                let first = index == 0;
+                let last = index + 1 == count;
+                let mut packet = template.clone();
+                packet.header.sequence_number = sequencer.next_sequence_number();
+                packet.header.marker = template.header.marker && last;
+                let mut payload = BytesMut::with_capacity(fragment.len() + 1);
+                payload.extend_from_slice(&[(u8::from(first) << 7) | (u8::from(last) << 6)]);
+                payload.extend_from_slice(fragment);
+                packet.payload = payload.freeze();
+                self.rtp_track.write_sframe_fragment(packet, &[], generation).await?;
             }
-            packetizer.packetize(&sample.data, samples)?
-        } else {
-            vec![]
-        };
+            return Ok(());
+        }
 
         let mut write_errs = vec![];
         for pkt in packets {
             if let Err(err) = self
                 .rtp_track
-                .write_rtp_with_extensions(pkt, extensions)
+                .write_sample_packet(pkt, extensions, generation)
                 .await
             {
                 write_errs.push(err);

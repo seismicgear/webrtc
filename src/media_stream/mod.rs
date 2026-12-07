@@ -5,6 +5,8 @@
 pub mod track_local;
 pub mod track_remote;
 
+pub use crate::security::payload::{MediaProtection, MediaProtectionEntry, MediaProtectionPlan, MediaSender};
+
 pub use rtc::media_stream::{MediaStreamId, MediaStreamTrack, MediaStreamTrackId};
 use rtc::media_stream::{
     MediaStreamTrackState, MediaTrackCapabilities, MediaTrackConstraints, MediaTrackSettings,
@@ -34,3 +36,4 @@ pub trait Track: Send + Sync + 'static {
     async fn codings(&self) -> Vec<RTCRtpEncodingParameters>;
     async fn add_coding(&self, coding: RTCRtpEncodingParameters);
 }
+

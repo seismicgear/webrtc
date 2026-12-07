@@ -6,6 +6,7 @@ use bytes::BytesMut;
 use rtc::interceptor::{Interceptor, NoopInterceptor};
 use rtc::shared::error::{Error, Result};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
 pub use rtc::data_channel::{
@@ -35,6 +36,9 @@ pub trait DataChannel: Send + Sync + 'static {
     async fn send_text(&self, text: &str) -> Result<()>;
     async fn poll(&self) -> Option<DataChannelEvent>;
     async fn close(&self) -> Result<()>;
+    /// Retire this handle before its SCTP stream identifier can be reused.
+    /// The peer connection invokes this when the transport closes the channel.
+    fn retire(&self) {}
 }
 
 #[derive(Debug, Clone)]
@@ -78,12 +82,8 @@ pub enum DataChannelEvent {
     /// data is being buffered. Applications should pause sending when this fires.
     OnBufferedAmountHigh,
 
-    /// OnMessage with a binary message arrival over the sctp transport from a remote peer.
-    ///
-    /// OnMessage can currently receive messages up to 16384 bytes
-    /// in size. Check out the detach API if you want to use larger
-    /// message sizes. Note that browser support for larger messages
-    /// is also limited.
+    /// An authenticated SCTP message with its original binary/text distinction.
+    /// The configured plaintext limit excludes the protected wire overhead.
     OnMessage(RTCDataChannelMessage),
 }
 
@@ -101,7 +101,10 @@ where
     inner: Arc<PeerConnectionRef<I>>,
 
     /// event receiver
-    evt_rx: Mutex<Receiver<DataChannelEvent>>,
+    evt_rx: Mutex<Option<Receiver<DataChannelEvent>>>,
+    generation: Option<u64>,
+    retirement_reported: AtomicBool,
+    retired: AtomicBool,
 }
 
 impl<I> DataChannelImpl<I>
@@ -114,11 +117,31 @@ where
         inner: Arc<PeerConnectionRef<I>>,
         evt_rx: Receiver<DataChannelEvent>,
     ) -> Self {
+        let generation = inner.security.generation().ok();
         Self {
             id,
             inner,
-            evt_rx: Mutex::new(evt_rx),
+            evt_rx: Mutex::new(Some(evt_rx)),
+            generation,
+            retirement_reported: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         }
+    }
+
+    fn check_generation(&self) -> Result<u64> {
+        if self.retired.load(Ordering::Acquire) || self.inner.stopped.load(Ordering::Acquire) {
+            return Err(Error::ErrDataChannelClosed);
+        }
+        let generation = self.generation.ok_or(Error::ErrDataChannelClosed)?;
+        self.inner.security.check_generation(generation)?;
+        Ok(generation)
+    }
+
+    async fn retired_event(&self) -> Option<DataChannelEvent> {
+        self.retired.store(true, Ordering::Release);
+        self.evt_rx.lock().await.take();
+        if self.retirement_reported.swap(true, Ordering::AcqRel) { None }
+            else { Some(DataChannelEvent::OnClose) }
     }
 }
 
@@ -132,6 +155,7 @@ where
     /// allowed to create multiple DataChannel objects with the same label.
     async fn label(&self) -> Result<String> {
         let mut peer_connection = self.inner.core.lock().await;
+        self.check_generation()?;
 
         Ok(peer_connection
             .data_channel(self.id)
@@ -144,6 +168,7 @@ where
     /// out-of-order delivery is allowed.
     async fn ordered(&self) -> Result<bool> {
         let mut peer_connection = self.inner.core.lock().await;
+        self.check_generation()?;
         Ok(peer_connection
             .data_channel(self.id)
             .ok_or(Error::ErrDataChannelClosed)?
@@ -154,6 +179,7 @@ where
     /// which transmissions and retransmissions may occur in unreliable mode.
     async fn max_packet_life_time(&self) -> Result<Option<u16>> {
         let mut peer_connection = self.inner.core.lock().await;
+        self.check_generation()?;
         Ok(peer_connection
             .data_channel(self.id)
             .ok_or(Error::ErrDataChannelClosed)?
@@ -164,6 +190,7 @@ where
     /// attempted in unreliable mode.
     async fn max_retransmits(&self) -> Result<Option<u16>> {
         let mut peer_connection = self.inner.core.lock().await;
+        self.check_generation()?;
         Ok(peer_connection
             .data_channel(self.id)
             .ok_or(Error::ErrDataChannelClosed)?
@@ -174,6 +201,7 @@ where
     /// DataChannel.
     async fn protocol(&self) -> Result<String> {
         let mut peer_connection = self.inner.core.lock().await;
+        self.check_generation()?;
         Ok(peer_connection
             .data_channel(self.id)
             .ok_or(Error::ErrDataChannelClosed)?
@@ -185,6 +213,7 @@ where
     /// application (true), or not (false).
     async fn negotiated(&self) -> Result<bool> {
         let mut peer_connection = self.inner.core.lock().await;
+        self.check_generation()?;
         Ok(peer_connection
             .data_channel(self.id)
             .ok_or(Error::ErrDataChannelClosed)?
@@ -204,6 +233,7 @@ where
     /// ready_state represents the state of the DataChannel object.
     async fn ready_state(&self) -> Result<RTCDataChannelState> {
         let mut peer_connection = self.inner.core.lock().await;
+        self.check_generation()?;
         Ok(peer_connection
             .data_channel(self.id)
             .ok_or(Error::ErrDataChannelClosed)?
@@ -218,6 +248,7 @@ where
     /// The threshold is set to u32::MAX by default.
     async fn buffered_amount_high_threshold(&self) -> Result<u32> {
         let mut peer_connection = self.inner.core.lock().await;
+        self.check_generation()?;
         Ok(peer_connection
             .data_channel(self.id)
             .ok_or(Error::ErrDataChannelClosed)?
@@ -229,6 +260,7 @@ where
     async fn set_buffered_amount_high_threshold(&self, threshold: u32) -> Result<()> {
         {
             let mut peer_connection = self.inner.core.lock().await;
+            self.check_generation()?;
             peer_connection
                 .data_channel(self.id)
                 .ok_or(Error::ErrDataChannelClosed)?
@@ -250,6 +282,7 @@ where
     /// The threshold is set to 0 by default.
     async fn buffered_amount_low_threshold(&self) -> Result<u32> {
         let mut peer_connection = self.inner.core.lock().await;
+        self.check_generation()?;
         Ok(peer_connection
             .data_channel(self.id)
             .ok_or(Error::ErrDataChannelClosed)?
@@ -261,6 +294,7 @@ where
     async fn set_buffered_amount_low_threshold(&self, threshold: u32) -> Result<()> {
         {
             let mut peer_connection = self.inner.core.lock().await;
+            self.check_generation()?;
             peer_connection
                 .data_channel(self.id)
                 .ok_or(Error::ErrDataChannelClosed)?
@@ -291,6 +325,9 @@ where
     async fn send(&self, data: BytesMut) -> Result<()> {
         {
             let mut peer_connection = self.inner.core.lock().await;
+            let maximum = peer_connection.data_channel_plaintext_limit();
+            let data = self.inner.security.seal_data_for_generation(
+                self.check_generation()?, self.id, false, &data, maximum)?;
             peer_connection
                 .data_channel(self.id)
                 .ok_or(Error::ErrDataChannelClosed)?
@@ -322,10 +359,13 @@ where
     async fn send_text(&self, text: &str) -> Result<()> {
         {
             let mut peer_connection = self.inner.core.lock().await;
+            let maximum = peer_connection.data_channel_plaintext_limit();
+            let data = self.inner.security.seal_data_for_generation(
+                self.check_generation()?, self.id, true, text.as_bytes(), maximum)?;
             peer_connection
                 .data_channel(self.id)
                 .ok_or(Error::ErrDataChannelClosed)?
-                .send_text(text)?;
+                .send(data)?;
         }
 
         self.inner
@@ -336,16 +376,36 @@ where
     }
 
     async fn poll(&self) -> Option<DataChannelEvent> {
-        self.evt_rx.lock().await.recv().await
+        if self.check_generation().is_err() { return self.retired_event().await; }
+        let event = {
+            let mut slot = self.evt_rx.lock().await;
+            slot.as_mut()?.recv().await
+        };
+        if self.check_generation().is_err() { return self.retired_event().await; }
+        let event = event?;
+        if matches!(&event, DataChannelEvent::OnMessage(_)) {
+            let Some(generation) = self.generation else { return self.retired_event().await; };
+            if self.inner.security.authorize_generation(generation).is_err() {
+                if self.check_generation().is_err() { return self.retired_event().await; }
+                return Some(DataChannelEvent::OnError);
+            }
+        }
+        if matches!(&event, DataChannelEvent::OnClose) {
+            self.retire();
+            self.retirement_reported.store(true, Ordering::Release);
+        }
+        Some(event)
     }
 
     async fn close(&self) -> Result<()> {
         {
             let mut peer_connection = self.inner.core.lock().await;
+            self.check_generation()?;
             peer_connection
                 .data_channel(self.id)
                 .ok_or(Error::ErrDataChannelClosed)?
                 .close()?;
+            self.retire();
         }
 
         self.inner
@@ -354,4 +414,7 @@ where
             .await
             .map_err(|e| Error::Other(format!("{:?}", e)))
     }
+
+    fn retire(&self) { self.retired.store(true, Ordering::Release); }
 }
+

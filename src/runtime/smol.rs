@@ -60,6 +60,65 @@ impl Runtime for SmolRuntime {
             Ok(Box::new(TcpStream { io: stream }) as Box<dyn AsyncTcpStream>)
         })
     }
+
+    fn connect_tls_socket<'a>(
+        &'a self,
+        remote_addr: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AsyncTlsSocket>>> + Send + 'a>> {
+        Box::pin(async move {
+            let stream = SmolTcpStream::connect(remote_addr).await?;
+            stream.set_nodelay(true)?;
+            Ok(Box::new(TlsSocket { io: stream }) as Box<dyn AsyncTlsSocket>)
+        })
+    }
+
+    fn resolve_host<'a>(
+        &'a self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
+        Box::pin(async move {
+            let mut addresses = ::smol::net::resolve(host).await?;
+            addresses.truncate(64);
+            Ok(addresses)
+        })
+    }
+
+    fn delay<'a>(
+        &'a self,
+        duration: Duration,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move { ::smol::Timer::after(duration).await; Ok(()) })
+    }
+}
+
+#[derive(Debug)]
+struct TlsSocket { io: SmolTcpStream }
+
+impl futures::io::AsyncRead for TlsSocket {
+    fn poll_read(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>, bytes: &mut [u8])
+        -> std::task::Poll<io::Result<usize>> {
+        futures::io::AsyncRead::poll_read(Pin::new(&mut self.io), context, bytes)
+    }
+}
+
+impl futures::io::AsyncWrite for TlsSocket {
+    fn poll_write(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>, bytes: &[u8])
+        -> std::task::Poll<io::Result<usize>> {
+        futures::io::AsyncWrite::poll_write(Pin::new(&mut self.io), context, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>)
+        -> std::task::Poll<io::Result<()>> {
+        futures::io::AsyncWrite::poll_flush(Pin::new(&mut self.io), context)
+    }
+    fn poll_close(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>)
+        -> std::task::Poll<io::Result<()>> {
+        futures::io::AsyncWrite::poll_close(Pin::new(&mut self.io), context)
+    }
+}
+
+impl AsyncTlsSocket for TlsSocket {
+    fn local_addr(&self) -> io::Result<SocketAddr> { self.io.local_addr() }
+    fn peer_addr(&self) -> io::Result<SocketAddr> { self.io.peer_addr() }
 }
 
 #[derive(Debug)]
@@ -476,3 +535,4 @@ pub fn broadcast_channel<T: Send + Clone + 'static>(capacity: usize) -> SmolBroa
 pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
     ::smol::block_on(future)
 }
+

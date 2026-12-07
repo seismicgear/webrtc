@@ -17,6 +17,7 @@ pub struct TrackLocalContext {
     pub(crate) rtp_sender_id: RTCRtpSenderId,
     pub(crate) rtp_parameters: RTCRtpParameters,
     pub(crate) driver_event_tx: Sender<PeerConnectionDriverEvent>,
+    pub(crate) security: crate::security::payload::PayloadSession,
 }
 
 #[async_trait::async_trait]

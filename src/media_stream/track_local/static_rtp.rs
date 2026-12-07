@@ -3,6 +3,7 @@ use crate::media_stream::Track;
 use crate::media_stream::track_local::{TrackLocal, TrackLocalContext};
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
 use crate::runtime::Mutex;
+use crate::security::payload::{MediaProtection, PayloadSession};
 use bytes::BytesMut;
 use rtc::media_stream::{
     MediaStreamId, MediaStreamTrack, MediaStreamTrackId, MediaStreamTrackState,
@@ -33,9 +34,41 @@ impl TrackLocalStaticRTP {
 
     pub async fn write_rtp_with_extensions(
         &self,
-        mut pkt: rtp::Packet,
+        pkt: rtp::Packet,
         extensions: &[rtp::extension::HeaderExtension],
     ) -> Result<()> {
+        self.write_with_extensions(pkt, extensions, None).await
+    }
+
+    pub(crate) async fn payload_session(&self) -> Result<PayloadSession> {
+        self.ctx.lock().await.as_ref().map(|ctx| ctx.security.clone())
+            .ok_or(Error::ErrBindFailed)
+    }
+
+    /// Only the sample sender calls this after encrypting the complete frame.
+    pub(crate) async fn write_sframe_fragment(&self, packet: rtp::Packet,
+        extensions: &[rtp::extension::HeaderExtension], generation: u64) -> Result<()>
+    {
+        self.write_with_extensions(packet, extensions, Some(generation)).await
+    }
+
+    pub(crate) async fn write_sample_packet(&self, packet: rtp::Packet,
+        extensions: &[rtp::extension::HeaderExtension], generation: u64) -> Result<()>
+    {
+        let packet = self.apply_extensions(packet, extensions).await?;
+        self.send_packet(packet, None, Some(generation)).await
+    }
+
+    async fn write_with_extensions(&self, pkt: rtp::Packet,
+        extensions: &[rtp::extension::HeaderExtension], protected_frame: Option<u64>) -> Result<()>
+    {
+        let pkt = self.apply_extensions(pkt, extensions).await?;
+        self.send_packet(pkt, protected_frame, None).await
+    }
+
+    pub(crate) async fn apply_extensions(&self, mut pkt: rtp::Packet,
+        extensions: &[rtp::extension::HeaderExtension]) -> Result<rtp::Packet>
+    {
         let mut write_errs = vec![];
 
         // Prepare the extensions data
@@ -78,11 +111,38 @@ impl TrackLocalStaticRTP {
             }
         }
 
-        if let Err(err) = self.write_rtp(pkt).await {
-            write_errs.push(err);
-        }
+        flatten_errs(write_errs)?;
+        Ok(pkt)
+    }
 
-        flatten_errs(write_errs)
+    async fn send_packet(&self, mut packet: rtp::Packet, protected_frame: Option<u64>,
+        expected_generation: Option<u64>) -> Result<()>
+    {
+        let ctx = self.ctx.lock().await.clone().ok_or(Error::ErrBindFailed)?;
+        let generation = expected_generation.or(protected_frame).unwrap_or(ctx.security.generation()?);
+        ctx.security.check_generation(generation)?;
+        let track = self.track.lock().await;
+        let codec = track.codec(packet.header.ssrc).ok_or(Error::CodecNotFound)?;
+        let mode = ctx.security.local_media_mode(track.stream_id(), track.track_id(),
+            packet.header.ssrc, &codec.mime_type)?;
+        if protected_frame.is_some() {
+            if mode != MediaProtection::EncodedFrame
+                || packet.payload.first().is_none_or(|descriptor| descriptor & 0x20 != 0)
+            { return Err(Error::Other("invalid encoded-frame RTP fragment".into())); }
+        } else {
+            if mode != MediaProtection::RtpPayload {
+                return Err(Error::Other("raw RTP requires an authorized packet protection profile".into()));
+            }
+            ctx.security.seal_rtp(track.stream_id(), track.track_id(), &mut packet)?;
+        }
+        if packet.marshal_size() > 1200 {
+            return Err(Error::Other("protected RTP exceeds the packet budget".into()));
+        }
+        drop(track);
+        ctx.security.check_generation(generation)?;
+        ctx.security.check()?;
+        ctx.driver_event_tx.send(PeerConnectionDriverEvent::SenderRtp(generation, ctx.rtp_sender_id, packet))
+            .await.map_err(|_| Error::Other("protected RTP delivery failed".into()))
     }
 }
 
@@ -202,26 +262,19 @@ impl TrackLocal for TrackLocalStaticRTP {
     }
 
     async fn write_rtp(&self, packet: rtp::Packet) -> Result<()> {
-        let ctx_opt = self.ctx.lock().await;
-        if let Some(ctx) = &*ctx_opt {
-            let tx = ctx.driver_event_tx.clone();
-            let rtp_sender_id = ctx.rtp_sender_id;
-            drop(ctx_opt);
-            tx.send(PeerConnectionDriverEvent::SenderRtp(rtp_sender_id, packet))
-                .await
-                .map_err(|e| Error::Other(format!("{:?}", e)))
-        } else {
-            Err(Error::Other("track is not binding yet".to_string()))
-        }
+        self.send_packet(packet, None, None).await
     }
 
     async fn write_rtcp(&self, packets: Vec<Box<dyn rtcp::Packet>>) -> Result<()> {
         let ctx_opt = self.ctx.lock().await;
         if let Some(ctx) = &*ctx_opt {
+            let generation = ctx.security.generation()?;
+            ctx.security.check()?;
             let tx = ctx.driver_event_tx.clone();
             let rtp_sender_id = ctx.rtp_sender_id;
             drop(ctx_opt);
             tx.send(PeerConnectionDriverEvent::SenderRtcp(
+                generation,
                 rtp_sender_id,
                 packets,
             ))
@@ -232,3 +285,4 @@ impl TrackLocal for TrackLocalStaticRTP {
         }
     }
 }
+

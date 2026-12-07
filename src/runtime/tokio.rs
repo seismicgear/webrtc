@@ -58,6 +58,69 @@ impl Runtime for TokioRuntime {
             Ok(Box::new(TcpStream { io: stream }) as Box<dyn AsyncTcpStream>)
         })
     }
+
+    fn connect_tls_socket<'a>(
+        &'a self,
+        remote_addr: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Box<dyn AsyncTlsSocket>>> + Send + 'a>> {
+        Box::pin(async move {
+            let stream = ::tokio::net::TcpStream::connect(remote_addr).await?;
+            stream.set_nodelay(true)?;
+            Ok(Box::new(TlsSocket { io: stream }) as Box<dyn AsyncTlsSocket>)
+        })
+    }
+
+    fn resolve_host<'a>(
+        &'a self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'a>> {
+        Box::pin(async move { Ok(::tokio::net::lookup_host(host).await?.take(64).collect()) })
+    }
+
+    fn delay<'a>(
+        &'a self,
+        duration: Duration,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
+        Box::pin(async move { ::tokio::time::sleep(duration).await; Ok(()) })
+    }
+}
+
+#[derive(Debug)]
+struct TlsSocket { io: ::tokio::net::TcpStream }
+
+impl futures::io::AsyncRead for TlsSocket {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        bytes: &mut [u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let mut buffer = ::tokio::io::ReadBuf::new(bytes);
+        match ::tokio::io::AsyncRead::poll_read(Pin::new(&mut self.io), context, &mut buffer) {
+            std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(buffer.filled().len())),
+            std::task::Poll::Ready(Err(error)) => std::task::Poll::Ready(Err(error)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl futures::io::AsyncWrite for TlsSocket {
+    fn poll_write(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>, bytes: &[u8])
+        -> std::task::Poll<io::Result<usize>> {
+        ::tokio::io::AsyncWrite::poll_write(Pin::new(&mut self.io), context, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>)
+        -> std::task::Poll<io::Result<()>> {
+        ::tokio::io::AsyncWrite::poll_flush(Pin::new(&mut self.io), context)
+    }
+    fn poll_close(mut self: Pin<&mut Self>, context: &mut std::task::Context<'_>)
+        -> std::task::Poll<io::Result<()>> {
+        ::tokio::io::AsyncWrite::poll_shutdown(Pin::new(&mut self.io), context)
+    }
+}
+
+impl AsyncTlsSocket for TlsSocket {
+    fn local_addr(&self) -> io::Result<SocketAddr> { self.io.local_addr() }
+    fn peer_addr(&self) -> io::Result<SocketAddr> { self.io.peer_addr() }
 }
 
 #[derive(Debug, Clone)]
@@ -400,3 +463,4 @@ pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
         .expect("failed to build tokio runtime")
         .block_on(future)
 }
+

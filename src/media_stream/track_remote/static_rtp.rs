@@ -1,8 +1,9 @@
 use crate::error::{Error, Result};
 use crate::media_stream::Track;
-use crate::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
+use crate::media_stream::track_remote::{DecodedMediaFrame, QueuedTrackRemoteEvent, TrackRemote, TrackRemoteEvent, UntrustedRtpMetadata};
 use crate::peer_connection::driver::PeerConnectionDriverEvent;
 use crate::runtime::{Mutex, Receiver, Sender};
+use crate::security::payload::{MediaProtection, PayloadSession, RtpFrameReassembler};
 use rtc::media_stream::{
     MediaStreamId, MediaStreamTrack, MediaStreamTrackId, MediaStreamTrackState,
     MediaTrackCapabilities, MediaTrackConstraints, MediaTrackSettings,
@@ -17,7 +18,9 @@ pub(crate) struct TrackRemoteStaticRTP {
     track: Mutex<MediaStreamTrack>,
     receiver_id: RTCRtpReceiverId,
     msg_tx: Sender<PeerConnectionDriverEvent>,
-    evt_rx: Mutex<Receiver<TrackRemoteEvent>>,
+    evt_rx: Mutex<Receiver<QueuedTrackRemoteEvent>>,
+    security: PayloadSession,
+    frames: Mutex<RtpFrameReassembler>,
 }
 
 impl TrackRemoteStaticRTP {
@@ -25,13 +28,16 @@ impl TrackRemoteStaticRTP {
         track: MediaStreamTrack,
         receiver_id: RTCRtpReceiverId,
         msg_tx: Sender<PeerConnectionDriverEvent>,
-        evt_rx: Receiver<TrackRemoteEvent>,
+        evt_rx: Receiver<QueuedTrackRemoteEvent>,
+        security: PayloadSession,
     ) -> Self {
         Self {
             track: Mutex::new(track),
             receiver_id,
             msg_tx,
             evt_rx: Mutex::new(evt_rx),
+            security,
+            frames: Mutex::new(RtpFrameReassembler::default()),
         }
     }
 }
@@ -137,8 +143,11 @@ impl Track for TrackRemoteStaticRTP {
 #[async_trait::async_trait]
 impl TrackRemote for TrackRemoteStaticRTP {
     async fn write_rtcp(&self, packets: Vec<Box<dyn rtc::rtcp::Packet>>) -> Result<()> {
+        let generation = self.security.generation()?;
+        self.security.check()?;
         self.msg_tx
             .send(PeerConnectionDriverEvent::ReceiverRtcp(
+                generation,
                 self.receiver_id,
                 packets,
             ))
@@ -147,6 +156,50 @@ impl TrackRemote for TrackRemoteStaticRTP {
     }
 
     async fn poll(&self) -> Option<TrackRemoteEvent> {
-        self.evt_rx.lock().await.recv().await
+        loop {
+            let queued = self.evt_rx.lock().await.recv().await?;
+            if self.security.check_generation(queued.generation).is_err() { continue; }
+            if matches!(&queued.event, TrackRemoteEvent::OnRtpPacket(_) | TrackRemoteEvent::OnRtcpPacket(_))
+                && self.security.authorize_generation(queued.generation).is_err()
+            { return Some(TrackRemoteEvent::OnError); }
+            return Some(queued.event);
+        }
+    }
+
+    async fn poll_frame(&self) -> Option<Result<DecodedMediaFrame>> {
+        loop {
+            match self.poll().await? {
+                TrackRemoteEvent::OnRtpPacket(packet) => {
+                    let entry = match self.security.remote_media(packet.header.ssrc) {
+                        Ok(entry) if entry.mode == MediaProtection::EncodedFrame => entry,
+                        _ => return Some(Err(Error::Other("track requires the encoded-frame profile".into()))),
+                    };
+                    let epoch = match self.security.epoch() {
+                        Ok(epoch) => epoch,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let assembled = self.frames.lock().await.push(epoch, packet);
+                    let (header, ciphertext) = match assembled {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) => continue,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let result = self.security.open_frame(&entry.stream_id, &entry.track_id,
+                        header.ssrc, &entry.codec, &ciphertext)
+                        .map(|data| DecodedMediaFrame { data, transport: UntrustedRtpMetadata { header } });
+                    return Some(result);
+                }
+                TrackRemoteEvent::OnError => return Some(Err(Error::Other("protected media receive failed".into()))),
+                TrackRemoteEvent::OnEnded => return None,
+                _ => {}
+            }
+        }
+    }
+
+    async fn decrypt_frame(&self, ssrc: u32, frame: &[u8]) -> Result<bytes::Bytes> {
+        let track = self.track.lock().await;
+        let codec = track.codec(ssrc).ok_or(Error::CodecNotFound)?;
+        self.security.open_frame(track.stream_id(), track.track_id(), ssrc, &codec.mime_type, frame)
     }
 }
+

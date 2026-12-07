@@ -110,6 +110,7 @@ where
                     rtp_sender_id: self.id.into(),
                     rtp_parameters: params.rtp_parameters,
                     driver_event_tx: self.inner.driver_event_tx.clone(),
+                    security: self.inner.security.clone(),
                 })
                 .await;
             *sender = Some(rtp_sender);
@@ -213,3 +214,4 @@ where
             .set_codec_preferences(codecs)
     }
 }
+

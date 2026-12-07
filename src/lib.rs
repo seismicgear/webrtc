@@ -18,6 +18,7 @@ pub mod media_stream;
 pub mod peer_connection;
 pub mod rtp_transceiver;
 pub mod runtime;
+pub mod security;
 
 /// Error and Result types
 ///
@@ -27,3 +28,4 @@ pub mod runtime;
 pub mod error {
     pub use rtc::shared::error::{Error, Result};
 }
+
